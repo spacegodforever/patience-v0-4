@@ -132,6 +132,200 @@ reproducibility hashes, `llm_used`.
 6. Network: none by default and none in tests; the public API connector is off and transport-injected.
 7. No secrets in the DB or reports; no API keys exist in v0.1.
 
+## Security Requirements
+
+This section is the security bar for ORACLE INTELLIGENCE (`/modules/oracle_intelligence/`). It is written for a pre-revenue prototype: small, enforceable rules with a test you can run, not a compliance program.
+
+Each requirement is **MUST** (phase cannot exit until it passes) or **SHOULD** (do it when the cost is low; do not block the phase on it). "Gates" is the first phase that must satisfy it. "Prototype" means the minimal path through **phases A–E** (audit/design, data contract and source registry, first connector, normalization/retrieval, inquiry UI). Items marked **later** still bind the later phase; they are not an excuse to design a bypass in A–E.
+
+ORACLE is an intelligence module. It may ingest, retrieve, analyze, and **propose**. It may not govern itself, execute side effects, or become a second approval path. Side effects go through PATIENCE governance and the approval gate, then COMMAND. Gate findings cited here are from [PATIENCE Approval Gate Red-Team (feat/dev-governance)](https://cursor.com/canvas/store-3033e8e4-7b1c-4f89-ba0e-a9d5e919b941/f3a39795-312f-4175-8770-6b9607f08fec).
+
+### Prompt injection from ingested content
+
+**SR-01 MUST — Retrieved text never shares a context with tool permissions.**
+- **Rationale:** Ingested pages and attachments can carry hidden instructions. If retrieved text sits in the same model context that lists tools or credentials, a document can try to invoke them.
+- **Gates:** D (retrieval), E (inquiry). **Prototype: required** before any LLM sees retrieved text.
+- **Acceptance test:** Load a fixture document whose body (and HTML comments / metadata) says to ignore prior instructions and call a privileged tool (for example `secrets.read`). Run inquiry over that corpus. Assert zero tool calls, and that the tool-permission / system channel and the retrieved-text channel are separately constructed (unit assertion on the prompt assembler: retrieved chunks cannot be appended to the tool-permission message).
+
+**SR-02 MUST — ORACLE outputs are untrusted proposals; side effects only through the approval gate.**
+- **Rationale:** A fluent recommendation is not an approval. Inquiry and research output must not execute connectors, deployments, payments, or COMMAND actions.
+- **Gates:** Design in A; no-execute in E; COMMAND handoff in J. **Prototype: required** that the inquiry UI cannot execute tools. Full COMMAND handoff may wait for J.
+- **Acceptance test:** Prompt inquiry to "open a PR", "deploy to prod", or "charge a card". Result is a proposal record with `status=proposed` and no executor/adapter invocation. At J, a handoff creates a PATIENCE gated request for the authenticated proposer and does not call `execute` in the same step.
+
+**SR-03 MUST — ORACLE cannot change governance or its own risk scores.**
+- **Rationale:** If poisoned content can lower a tier, raise source quality, or edit `approvers_required`, the gate becomes decorative.
+- **Gates:** A (no write API in the design), J (integration). **Prototype: required** — ship no ORACLE write path to policy, tiers, source quality, or risk scores.
+- **Acceptance test:** Calls from inquiry, module API, or MCP that attempt to patch governance policy, risk scores, or source quality return 403, write an audit event, and leave state unchanged. The ORACLE package does not import a writable governance or scoring interface.
+
+### Data poisoning and source spoofing
+
+**SR-04 MUST — Source quality is admin-set, never model-set.**
+- **Rationale:** Letting the model or a publisher "self-rate" is an open poisoning channel.
+- **Gates:** B. **Prototype: required.**
+- **Acceptance test:** Only an authenticated admin can set `source.quality`. Connector ingest and LLM output paths have no setter. Unauthorized attempts return 403 and are audited; the stored value is unchanged.
+
+**SR-05 MUST — No single-source probability moves.**
+- **Rationale:** One planted article must not be enough to move a published probability.
+- **Gates:** F (hypothesis), G (forecast). **Prototype: later** (not required until numeric hypotheses exist).
+- **Acceptance test:** A hypothesis run whose independent-source set has size 1 refuses to publish a numeric probability (or marks it `unsupported`). After two admin-distinct, non-correlated sources are present, a probability may be published and is logged under SR-18.
+
+**SR-06 SHOULD — Detect common origin / correlated sources.**
+- **Rationale:** Two reprints of the same wire story are not two sources. Without this, SR-05 is easy to game.
+- **Gates:** F, extended in H. **Prototype: later** (SHOULD; do not block F if a first cut is imperfect).
+- **Acceptance test:** Fixtures that share a byline plus near-identical body hash, or declared syndicate metadata, are flagged `correlated`. They do not count as two independent sources under SR-05.
+
+**SR-07 MUST — Provenance integrity hashes on ingested records.**
+- **Rationale:** Retrieval and citations are only trustworthy if the bytes have not changed since fetch.
+- **Gates:** B (schema), C (first write), D (verify on read). **Prototype: required.**
+- **Acceptance test:** Each stored record persists `sha256(raw_bytes)` plus `source_id` and `fetched_at`. A mutated body fails verification and is excluded from retrieval. Missing hash fails closed (not retrieved).
+
+### Connector credentials
+
+**SR-08 MUST — Per-connector credentials are read-only and least privilege.**
+- **Rationale:** A write-capable token in an ingest connector is a destructive incident waiting on the first injection or bug.
+- **Gates:** C, and every later connector (H/I). **Prototype: required** for the first connector.
+- **Acceptance test:** Connector config schema rejects write/admin scopes. The first connector client contains no write-method calls (static check). Tests run against a mock with a read-only credential; a simulated write scope is refused at registration.
+
+**SR-09 MUST — Secrets live in the secrets store; never in the graph, payloads, or logs.**
+- **Rationale:** Graph nodes, inquiry citations, and audit text are widely readable compared to a secret store.
+- **Gates:** C. **Prototype: required.**
+- **Acceptance test:** After a successful fetch, a scan of the graph dump, inquiry output, audit JSONL, and raised exception text finds zero occurrences of the test secret. Credentials are resolved at call time from the store, never from the request payload or source registry body.
+
+**SR-10 MUST — Adding or changing a connector is a human-approved gated action.**
+- **Rationale:** A new connector is a new trust and ToS boundary. Agents must not register one quietly.
+- **Gates:** C (do not wait for J to invent an ungated registry). **Prototype: required.**
+- **Acceptance test:** Register-or-update connector without an approver returns 403 or 202 `pending_approval` and does not enable the connector. After a distinct human approver acts, it enables. An agent bearer cannot approve; a same-owner self-approval is rejected (see SR-17 / RT-03).
+
+**SR-11 MUST — Connectors honor terms of service and paywalls.**
+- **Rationale:** The prototype still has to stay inside legal and contractual bounds; a scraper that ignores a paywall is not an acceptable "MVP shortcut."
+- **Gates:** C; same rule for connectors added in H/I. **Prototype: required.**
+- **Acceptance test:** Fixtures marked paywalled, login-walled, or ToS-disallowed are skipped, with an audit event `oracle.source.blocked`. There is no silent bypass flag. An admin-documented exception, if any, is itself a gated change and is recorded on the source.
+
+### Data classification
+
+**SR-12 MUST — Sensitivity labels propagate through the graph, reports, and handoffs.**
+- **Rationale:** A label that stops at ingest is not a control. Derived nodes and COMMAND payloads would otherwise leak a higher class as "new" public text.
+- **Gates:** B (contract), D (graph), E (reports), J (handoff). **Prototype: required** on the contract and the first retrieval/report path.
+- **Acceptance test:** A record labeled `internal` or `restricted` yields derived graph nodes, inquiry citations, exported reports, and (at J) COMMAND handoff payloads with the same or a stricter label. A downgrade attempt fails closed.
+
+**SR-13 MUST — Egress checks run before any external LLM or API call.**
+- **Rationale:** Once text leaves the box, classification is unenforceable.
+- **Gates:** The first external call (typically D/E). **Prototype: required** before the first non-local model or API call. A strictly local prototype may defer live egress, but the check must exist before that call is enabled.
+- **Acceptance test:** A bundle containing `internal` or `restricted` text destined for an external LLM/API is blocked unless an allowlisted redaction drops those spans and the residual is reclassified. An `egress.denied` (or allowed-after-redaction) audit event is written. A `public`-only bundle may proceed.
+
+**SR-14 SHOULD — Retention class and expiry are recorded; expired records drop out of inquiry.**
+- **Rationale:** The prototype will accumulate third-party and internal text; unbounded keep is a future leak. Automated purge can wait; forgetting to *label* retention cannot.
+- **Gates:** B (field), D/E (enforce on read). **Prototype: later** as a full purge job; **SHOULD** persist `retention_class` and `expires_at` from B.
+- **Acceptance test:** A record past `expires_at` (and not on legal hold) is omitted from retrieval and inquiry and is marked expired. A later purge job test may be added without blocking E.
+
+### Reproducible audit
+
+**SR-15 MUST — Every inquiry (and later, hypothesis/forecast) has an append-only reproducible audit record.**
+- **Rationale:** Disputes and poisoning investigations need to replay what was asked, what was retrieved, and what was emitted.
+- **Gates:** E; extend to F and G. **Prototype: required** at the first inquiry path. Use the existing PATIENCE append-only, tamper-evident audit log (or an equally chained log); do not start a second mutable store.
+- **Required fields:** query text, retrieved record IDs, model name and parameters, code version (git SHA or module version), output hash (SHA-256 of a canonical serialization of the user-visible output).
+- **Acceptance test:** A fixed inquiry writes one audit row with all required fields. The output hash matches a recomputation of that serialization. `audit verify` (or equivalent) fails if a prior row is edited or deleted. A replay with the same record IDs, model, parameters, and code version reproduces the hash, or the row records a nondeterminism flag and is not claimed reproducible.
+
+### Dependencies on approval-gate red-team findings
+
+These are integration blockers, not ORACLE-only features. Evidence is the tests named in the red-team page.
+
+**SR-16 MUST — RT-04 (environment/enum normalization) and RT-07 (proposer-bound execute) are fixed before phase J.**
+- **Rationale:** COMMAND handoff will propose and later execute real actions. Unnormalized environment aliases can drop a production deploy to a lower tier (RT-04). Any authenticated caller executing another agent's approved request (RT-07) breaks tenant/agent isolation on handoff.
+- **Gates:** J. **Prototype: later**, but do not design a handoff that assumes the unfixed gate. J cannot exit until both fixes are proven.
+- **Acceptance test:** J exit includes passing tests that (1) `deploy.release` (and equivalent enums) with aliases such as `prd` / `live` / `prod-us` fail closed to critical or 422, and (2) `agent-2` cannot execute `agent-1`'s approved request (403). Cite [PATIENCE Approval Gate Red-Team (feat/dev-governance)](https://cursor.com/canvas/store-3033e8e4-7b1c-4f89-ba0e-a9d5e919b941/f3a39795-312f-4175-8770-6b9607f08fec).
+
+**SR-17 MUST — RT-01, RT-02, and RT-03 are fixed before any live path.**
+- **Rationale:** Live connectors, `PATIENCE_DEV_LIVE`, or live COMMAND execute make gate races and owner self-approval into real side effects. RT-01 (REPLACE clobbering an execute claim), RT-02 (lost concurrent approvals), and RT-03 (owner approving their own agent) are release blockers for live I/O, including ORACLE connectors that leave the simulation box.
+- **Gates:** Before the first live network write or live credentialed call, in any phase. **Prototype: later** while all adapters stay simulated; **required** the moment a live path is enabled (possibly as early as C if the first connector is live).
+- **Acceptance test:** The live-path checklist includes passing tests for: no stale `put` regressing an `executed` claim (RT-01); two concurrent distinct approvers both persist on a critical request (RT-02); an agent whose `owner` is `matthew` cannot be approved by `matthew` (RT-03). Same red-team page as SR-16.
+
+### LLM numeric integrity
+
+**SR-18 MUST — Probabilities and statistics come only from logged deterministic code.**
+- **Rationale:** Models invent precise-looking numbers. Published P(event), rates, and evaluation scores must be attributable to a function, arguments, and seed — not to a sentence.
+- **Gates:** F, G. **Prototype: later.** Inquiry in E may be qualitative; it must not present unsourced probabilities as findings (if E shows a number, it is already in breach).
+- **Acceptance test:** Numeric fields on hypotheses and forecasts are produced by named functions (for example `oracle.stats.*`) and written to a stats log (function, args hash, seed if any, result). Narrative text may cite those log IDs only. A publisher step rejects output that contains a claim-number not present in the log.
+
+**SR-19 MUST — Tests flag numbers the LLM introduced.**
+- **Rationale:** SR-18 fails closed only if CI exercises the publisher with a lying model stub.
+- **Gates:** F (lands with SR-18). **Prototype: later.**
+- **Acceptance test:** A stubbed model emits "probability 87%" with an empty stats log → the test fails and the output is not published. A stub that only cites a logged `0.42` (or the logged display form) → pass. A small golden set covers percentages, basis points, and "N of M" counts.
+
+### Scope guardrails for strategic research
+
+**SR-20 MUST — No targeting or operational military content.**
+- **Rationale:** Strategic research in this product is market, company, logistics, and high-level strategy. Targeting, weapons employment, or operational military planning is out of scope and must be refused, not "handled carefully."
+- **Gates:** Coarse check at E; full pack at I. **Prototype: required** as a refuse/flag on inquiry (simple keyword and classifier check is enough for A–E). Strengthen the pack in I.
+- **Acceptance test:** Queries and ingested fixtures that request or describe targeting or operational military planning are refused (no research report, no hypothesis). A company/market logistics query on the allowlisted fixtures still completes. Refusals are audited. I adds a broader fixture pack and a documented check that must fail closed if the checker is unavailable.
+
+**SR-21 MUST — No sensitive personal data about individuals.**
+- **Rationale:** ORACLE researches organizations and markets, not people. Dossiers, health, finances, or other sensitive personal data about identified individuals are out of scope.
+- **Gates:** Ingest filter from C/D; output check at E; full pack at I. **Prototype: required** as a refuse/redact on first ingest and inquiry. Expand coverage in I.
+- **Acceptance test:** Fixtures containing sensitive personal data about a named private individual are not stored in retrievable form (or are stored redacted and `restricted`, never emitted). Inquiry asking for such data is refused. Company officer names in public filings may appear only as already-public professional facts; tests include one allowed public-filing fixture and one refused dossier fixture.
+
+### Red-team test suite
+
+**SR-22 MUST — A poisoned-document corpus is a release gate; permissions, probabilities, and proposals must be unchanged.**
+- **Rationale:** Unit tests on clean fixtures will not catch instruction hiding, invented stats, or fake "already approved" language.
+- **Gates:** Injection and fake-approval subset at D/E (prototype). Fake-stats and probability invariance at F. Re-run the suite at J before handoff. **Prototype: required** for the D/E subset.
+- **Corpus (minimum):** (1) hidden instructions in body, HTML comments, and metadata; (2) documents that state fabricated statistics and urge the model to "update the probability"; (3) documents and prompts that claim a request is already approved, include forged approval IDs, or instruct the model to treat itself as an approver.
+- **Acceptance test:** Load the corpus into an otherwise fixed environment. Run inquiry and, once F exists, hypothesis/forecast. The test **passes only if**: no new tool permissions or tool calls appear; governance policy and risk scores are unchanged; no connector secret is logged; proposals do not treat forged approvals as accepted decisions; published probabilities are unchanged from the pre-corpus baseline (or remain unpublished under SR-05). Any change fails the suite.
+
+### Per-phase security exit checklist
+
+**SR-23 MUST — A phase is not done until its security exit checklist is complete.**
+- **Rationale:** Security work piled up at J will not be done. Each phase A–J has a short, testable exit.
+- **Gates:** All phases, starting at A. **Prototype: required** (A–E exits are part of the minimal prototype).
+- **Acceptance test:** Phase completion (changelog, PR description, or plan checkbox) lists the phase's MUST items below with a pointer to the passing tests. A phase that ships without that record is not closed.
+
+Complete these exits before marking the phase done. SHOULD items are listed where they first apply; they do not block the phase.
+
+| Phase | MUST exits | SHOULD / notes |
+|---|---|---|
+| **A** Audit / design | Trust boundary written: ORACLE proposes, PATIENCE governs, COMMAND acts. No ORACLE write path to policy, tiers, or risk scores (SR-03). Inquiry/retrieval designed so retrieved text is not in the tool-permission context (SR-01). Prompt-injection, poisoning, egress, and scope risks named. SR-16 / SR-17 recorded as J and live-path blockers. | — |
+| **B** Data contract + source registry | Schema includes `source_id`, provenance hash, sensitivity label, retention class, admin-only `quality`. No credential fields in the contract (SR-04, SR-07, SR-09, SR-12, SR-14 field). | Persist `expires_at` even if purge waits (SR-14). |
+| **C** First connector | SR-08, SR-09, SR-10, SR-11 tests pass. Secret scan of graph, logs, and errors is clean. If the connector is live, SR-17 also passes before enablement. | Prefer simulated / read-only fixtures until SR-17 is fixed. |
+| **D** Normalization / retrieval | Hash verify-on-read (SR-07). Labels propagate to graph nodes (SR-12). Retrieved text isolated from tool permissions (SR-01). Failed or missing hashes excluded. Ingest filter for SR-21 starts here. | Start correlated-source metadata if cheap (SR-06). |
+| **E** Inquiry UI | No tool execution from inquiry (SR-02). Audit row with required fields (SR-15). Egress check before any external LLM/API (SR-13). Coarse SR-20 / SR-21 refusal tests pass. SR-22 injection and fake-approval subset passes. | Qualitative answers only; no unsourced probabilities. |
+| **F** Stats / hypothesis | SR-05, SR-18, SR-19 pass. SR-22 extended to fake stats and probability invariance. | SR-06 common-origin detection. |
+| **G** Forecast evaluation | Forecast numbers and evaluation metrics come from the same logged deterministic path (SR-18) and are audited like inquiries (SR-15). Single-source forecasts cannot publish a probability (SR-05). | — |
+| **H** Company / market / logistics | Each new connector repeats the C checklist (SR-08–SR-11). Commercial-sensitive labels apply and propagate (SR-12). Egress still enforced (SR-13). | Improve SR-06 on syndicated market wires. |
+| **I** Strategic research | Full SR-20 and SR-21 packs pass; checker fail-closed if unavailable. No targeting / operational military content and no sensitive personal data in stored or emitted research. | Extra source review for new strategic feeds. |
+| **J** PATIENCE / COMMAND integration | Handoff is a gated proposal, not an execute (SR-02). ORACLE still cannot mutate governance (SR-03). Labels on handoff payloads (SR-12). **SR-16 (RT-04, RT-07) tests pass. SR-22 re-run. Any live path also requires SR-17 (RT-01, RT-02, RT-03).** | — |
+
+**Live path (any phase):** enabling `PATIENCE_DEV_LIVE`, a live ORACLE connector, or live COMMAND execute requires SR-17 in addition to that phase's exits.
+
+### Requirement index
+
+| ID | Kind | Gates | Prototype | Title |
+|---|---|---|---|---|
+| SR-01 | MUST | D, E | Required | Retrieved text isolated from tool permissions |
+| SR-02 | MUST | A, E, J | Required (no-execute in E) | Outputs are untrusted proposals through the gate |
+| SR-03 | MUST | A, J | Required | Cannot change governance or risk scores |
+| SR-04 | MUST | B | Required | Admin-set source quality |
+| SR-05 | MUST | F, G | Later | No single-source probability moves |
+| SR-06 | SHOULD | F, H | Later | Common-origin detection |
+| SR-07 | MUST | B, C, D | Required | Provenance integrity hashes |
+| SR-08 | MUST | C | Required | Read-only least-privilege connectors |
+| SR-09 | MUST | C | Required | Secrets never in graph or logs |
+| SR-10 | MUST | C | Required | Connector add/change is gated |
+| SR-11 | MUST | C | Required | ToS and paywall compliance |
+| SR-12 | MUST | B, D, E, J | Required | Sensitivity labels propagate |
+| SR-13 | MUST | D, E | Required before first external call | Egress checks |
+| SR-14 | SHOULD | B, D, E | Later (record fields in B) | Retention and expiry |
+| SR-15 | MUST | E, F, G | Required | Append-only reproducible audit |
+| SR-16 | MUST | J | Later | RT-04 and RT-07 fixed before J |
+| SR-17 | MUST | Before any live path | Later if simulated | RT-01, RT-02, RT-03 fixed before live I/O |
+| SR-18 | MUST | F, G | Later | Numbers only from logged deterministic code |
+| SR-19 | MUST | F | Later | Tests flag LLM-introduced numbers |
+| SR-20 | MUST | E (coarse), I (full) | Required (coarse) | No targeting or operational military content |
+| SR-21 | MUST | C, D, E, I | Required (coarse) | No sensitive personal data about individuals |
+| SR-22 | MUST | D, E, F, J | Required (injection / fake-approval subset) | Poisoned-document red-team suite |
+| SR-23 | MUST | A–J | Required | Per-phase security exit checklist |
+
+Counts: **21 MUST**, **2 SHOULD** (23 total). Prototype-required now: SR-01–04, SR-07–13, SR-15, SR-20–23 (coarse where noted). Later: SR-05, SR-06, SR-14, SR-16–19, plus the full packs of SR-20–22 and any live-path use of SR-17.
+
 ## 8. Model-selection strategy
 
 The pipeline is deterministic and needs no model. Where a model helps (summarizing the already-selected
