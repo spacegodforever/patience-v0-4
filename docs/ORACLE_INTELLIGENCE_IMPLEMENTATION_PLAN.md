@@ -1,8 +1,8 @@
 # Oracle Intelligence: implementation plan (v0.1 prototype and phases A-J)
 
 Status: plan plus the first working core (see `docs/ORACLE_INTELLIGENCE_V0_1_REPORT.md` for what was
-built and tested). Branch `feat/oracle-intelligence-v0.1`, off `feat/structured-outputs-audit-reports`
-(3c4a2d1). Local only: nothing pushed, no PR, no deploy. The audit log is append-only and
+built and tested). This revision is on `docs/oracle-intel-security-requirements`, draft PR #20
+against `feat/installer`; not merged, no deploy. The audit log is append-only and
 tamper-evident; nothing in this plan claims readiness, certification or compliance.
 
 ## 0. Version mismatch finding
@@ -82,12 +82,16 @@ stub, OFF).
    explicit `allowed_callers` list (`["*"]` only if stated). Registration is audited.
 2. `public_api` sources must be `https`, host in `PATIENCE_INTEL_API_HOSTS` (empty by default, so none
    register), and are fetched only when `PATIENCE_INTEL_CONNECTORS_LIVE=1` **and** a transport is
-   injected. v0.1 ships no real transport, so there is no network code path. Only documented JSON/CSV
-   APIs; no HTML scraping, no login or paywall handling, no robots bypass.
-3. Candidate documented sources for later phases (to be checked against current terms before use, none
-   verified here): SEC EDGAR submissions/companyfacts APIs (public, requires a declared User-Agent and
-   rate limiting), central-bank and statistics-agency open-data APIs, and licensed market-data feeds the
-   user already has rights to. Terms, rate limits and licensing must be read at implementation time.
+   injected, **and** only after **SR-17** (RT-01, RT-02, RT-03) is met. The same SR-17 gate applies to
+   Phase H and to the existing SEC EDGAR connector (`oracle_intelligence/sec_edgar.py`). That connector
+   is read-only and OFF by default; live fetching also needs `PATIENCE_INTEL_SEC_EDGAR_LIVE=1`, a source
+   registered and switched live by a named approver, and a declared User-Agent
+   (`PATIENCE_INTEL_SEC_USER_AGENT`, no default). Default config still has no enabled live transport.
+   Only documented JSON/CSV APIs; no HTML scraping, no login or paywall handling, no robots bypass.
+3. Further candidate documented sources for later phases (to be checked against current terms before
+   use, none verified here): central-bank and statistics-agency open-data APIs, and licensed
+   market-data feeds the user already has rights to. Terms, rate limits and licensing must be read at
+   implementation time, including before any live use of the existing SEC EDGAR connector.
 
 ## 5. Database changes
 
@@ -123,10 +127,17 @@ reproducibility hashes, `llm_used`.
    approver. Per-source `allowed_callers` filters ingest, search and inquiry; denials are audited.
 2. Intelligence code has no path to approve, execute, change a tier, or touch permissions or the gate
    store (AST test). Oracle output may retrieve, interpret and recommend only.
-3. Retrieved text is data: injection classifier + extra patterns at ingest; quarantined records are not
-   returned as evidence or sent to a model; instruction-like text never alters behaviour (test).
+3. Retrieved text is data. v0.1 runs an injection classifier plus extra patterns at ingest and
+   quarantines flagged records so they are not returned as evidence or sent to a model;
+   instruction-like text must not alter behaviour (test). This is a **v0.1 subset** and **does not
+   satisfy SR-01**, which also requires that retrieved text never share a context with tool
+   permissions (separate channels in the prompt assembler).
 4. Audit: source registered/refused, ingest batch (counts + batch hash), search, query, report read,
-   access denied. Fields are ids, hashes and counts only. Ingest fails closed if the audit write fails.
+   access denied. Ingest fails closed if the audit write fails. For inquiry (and later
+   hypothesis/forecast) records, **SR-15 is authoritative**: required fields are query text,
+   retrieved record IDs, model name and parameters, code version (git SHA or module version), and
+   output hash (SHA-256 of a canonical serialization of the user-visible output). The older "ids,
+   hashes and counts only" rule is withdrawn; v0.1 audit events are not a substitute for SR-15.
 5. Limits: 2 MB per ingest, 5,000 rows, field length caps, finite numbers only, UTF-8 only, date rules
    (unparseable or future-dated publication times rejected).
 6. Network: none by default and none in tests; the public API connector is off and transport-injected.
@@ -134,7 +145,9 @@ reproducibility hashes, `llm_used`.
 
 ## Security Requirements
 
-This section is the security bar for ORACLE INTELLIGENCE (`/modules/oracle_intelligence/`). It is written for a pre-revenue prototype: small, enforceable rules with a test you can run, not a compliance program.
+This section is the security bar for ORACLE INTELLIGENCE (`oracle_intelligence/` at the repository root). It is written for a pre-revenue prototype: small, enforceable rules with a test you can run, not a compliance program.
+
+Phases A–J are defined once, in section 10, and are the same letters used in the gates and SR-23 exits below. An earlier draft used a different lettering (A = store, H = live connectors, J = model interpretation); that lettering is withdrawn.
 
 Each requirement is **MUST** (phase cannot exit until it passes) or **SHOULD** (do it when the cost is low; do not block the phase on it). "Gates" is the first phase that must satisfy it. "Prototype" means the minimal path through **phases A–E** (audit/design, data contract and source registry, first connector, normalization/retrieval, inquiry UI). Items marked **later** still bind the later phase; they are not an excuse to design a bypass in A–E.
 
@@ -294,7 +307,7 @@ Complete these exits before marking the phase done. SHOULD items are listed wher
 | **I** Strategic research | Full SR-20 and SR-21 packs pass; checker fail-closed if unavailable. No targeting / operational military content and no sensitive personal data in stored or emitted research. | Extra source review for new strategic feeds. |
 | **J** PATIENCE / COMMAND integration | Handoff is a gated proposal, not an execute (SR-02). ORACLE still cannot mutate governance (SR-03). Labels on handoff payloads (SR-12). **SR-16 (RT-04, RT-07) tests pass. SR-22 re-run. Any live path also requires SR-17 (RT-01, RT-02, RT-03).** | — |
 
-**Live path (any phase):** enabling `PATIENCE_DEV_LIVE`, a live ORACLE connector, or live COMMAND execute requires SR-17 in addition to that phase's exits.
+**Live path (any phase):** enabling `PATIENCE_DEV_LIVE`, `PATIENCE_INTEL_CONNECTORS_LIVE`, Phase H, the existing SEC EDGAR connector's live path, any other live ORACLE connector, or live COMMAND execute requires **SR-17** (RT-01, RT-02, RT-03) in addition to that phase's exits. None of those live paths are enabled until SR-17 is met.
 
 ### Requirement index
 
@@ -347,18 +360,31 @@ mutation checks on the key controls. Later: a labelled evaluation set and foreca
 
 ## 10. Phases and complexity (S = days, M = 1-2 weeks, L = 3+ weeks; estimates, not measured)
 
-| Phase | Content | Size | In v0.1 |
+This is the single canonical A–J map. The Security Requirements section (SR-01–SR-23, including the
+SR-23 exits) uses the same letters. An earlier draft used a different lettering (A = store and
+registry, B = ingestion, C = index and retrieval, D = statistics, E = hypotheses and reports,
+F = API and audit wiring, G = Streamlit, H = live connectors, I = forecasting, J = model
+interpretation) and marked A–G as Done. That lettering, and those Done marks, are withdrawn.
+
+A phase is not Done until its SR-23 security exit checklist is complete, with a pointer to the
+passing tests (see SR-23). Implementation of a slice of the work in v0.1 is not a security exit.
+
+| Phase | Content | Size | Status |
 |---|---|---|---|
-| A | Store, forward migrations, source registry, access lists | S | Done |
-| B | Ingestion: csv/json/text, normalize, validate, dedupe, classify, quarantine | M | Done (PDF not done) |
-| C | Index and retrieval, question interpretation (rules) | S | Done (term index, no semantic search) |
-| D | Statistics engine (descriptive, change, MA, correlation, trend, missing, anomaly) | M | Done |
-| E | Hypotheses, missing evidence, strict report, markdown render | M | Done (templated) |
-| F | API, audit, governance wiring | M | Done |
-| G | Streamlit page | S | Done (minimal) |
-| H | Live documented-API connectors, rate limits, license checks, scheduling | L | Interface + OFF stub only |
-| I | Forecasting with documented baselines, outcome recording, accuracy metrics | L | Tables only |
-| J | Model-assisted interpretation, evaluation set, PDF path, hardening, intel report category in `audit_report` | L | Optional model hook only |
+| A | Audit / design: trust boundary (ORACLE proposes, PATIENCE governs, COMMAND acts); no ORACLE write path to policy, tiers, or risk scores; retrieval designed so retrieved text is not in the tool-permission context; prompt-injection, poisoning, egress, and scope risks named; SR-16 / SR-17 recorded as J and live-path blockers | S | Design is written in this plan; v0.1 includes an AST test that intelligence code does not import the gate. Security exit not yet met. |
+| B | Data contract + source registry: store, forward migrations, source registry, access lists, provenance hashes, report contract | S | implemented in v0.1, security exit not yet met |
+| C | First connector | M | implemented in v0.1, security exit not yet met (public-API stub OFF by default, plus a read-only SEC EDGAR connector that is also OFF by default). Live enablement of `PATIENCE_INTEL_CONNECTORS_LIVE`, this connector, or Phase H is gated on SR-17 (RT-01, RT-02, RT-03). |
+| D | Normalization / retrieval: ingest (csv/json/text), normalize, validate, dedupe, classify, quarantine, term index, rule-based question interpretation | M | implemented in v0.1, security exit not yet met. PDF ingestion and semantic search are not done. |
+| E | Inquiry UI: inquiry path, strict report, markdown render, API/audit wiring for register/ingest/search/query/report-read, Streamlit page | M | implemented in v0.1, security exit not yet met (templated reports, minimal Streamlit page). v0.1 audit events do not yet satisfy SR-15. |
+| F | Stats / hypothesis: descriptive statistics, competing hypotheses | M | implemented in v0.1, security exit not yet met (stdlib statistics; templated hypotheses with probability null). |
+| G | Forecast evaluation: documented baselines, outcome recording, accuracy metrics | L | `forecasts` and `forecast_outcomes` tables only in v0.1; no documented method. Security exit not met. |
+| H | Company / market / logistics: further live documented-API connectors, rate limits, license checks, scheduling | L | No additional live connector beyond the OFF-by-default SEC EDGAR connector in C. Phase H, `PATIENCE_INTEL_CONNECTORS_LIVE`, and the SEC EDGAR live path are gated on SR-17 (RT-01, RT-02, RT-03). Security exit not met. |
+| I | Strategic research: full SR-20 and SR-21 packs | L | Not implemented (coarse scope limits are stated in this plan only). Security exit not met. |
+| J | PATIENCE / COMMAND integration: gated handoff, not execute | L | Not implemented. v0.1's optional model-summary hook is not a COMMAND handoff. Security exit not met. J also requires SR-16 (RT-04, RT-07). |
+
+Remaining work that lived under the withdrawn lettering, still not done: PDF ingestion (D);
+semantic search (D); an `intel.*` category in `audit_report.py` (E/F); a labelled evaluation set
+and forecast-accuracy tracking (F/G, and section 8).
 
 ## 11. Minimal first prototype (what v0.1 is)
 
